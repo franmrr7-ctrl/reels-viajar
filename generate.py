@@ -1,57 +1,68 @@
 #!/usr/bin/env python3
-"""Genera un Reel vertical (1440x2560, mp4) de Viajar por Viajar a partir de un JSON de guia de viaje.
+"""Genera un Reel vertical (1080x1920, mp4) de Viajar por Viajar a partir de un JSON de guia de viaje.
 
 Uso: python generate.py guia.json salida.mp4
 
-Formato del JSON (ver examples/granada.json). "gancho" es el TITULAR grande de la portada (2-3 lineas de max. 14 caracteres); "titulo" es el destino (rotulo pequeno); cada paso lleva UN dato corto:
+Filosofia v3: el reel es para SOÑAR con el sitio, no para leer una ficha. Fotos a pantalla completa (con zoom/paneo
+suave y fundidos), un plano nuevo cada ~2,4 s, una sola frase corta encima. Las fotos de cada lugar se buscan en
+Wikimedia Commons (reales, grandes, licencias que permiten uso comercial; el credito va en el propio video) y, si no
+hay, se usan las del articulo.
+
+Formato del JSON (mismos campos que antes, ver examples/granada.json):
 {
   "name": "granada-en-diciembre",
-  "photo_url": "https://.../foto.jpg",
-  "titulo": ["Granada", "en diciembre"],
-  "gancho": ["Sin horno y sin prisa", "Se hace sola en la nevera"],
-  "lugares": ["La Alhambra", "Albaicin", ...],
-  "post_id": 89786,   (el generador toma las fotos del articulo por la API de WordPress; o bien "fotos": [urls])
-  "pasos": [
-    {"titulo": ["Alhambra", "sin colas"], "texto": ["...", "..."]},
-    {"titulo": [...], "texto": [...]},
-    {"titulo": [...], "texto": [...]}
-  ],
+  "photo_url": "https://.../foto.jpg",       (portada de reserva)
+  "titulo": ["Ruta por", "Granada"],          (el destino; se limpia "Ruta por", "Que ver en"...)
+  "gancho": [...],                            (opcional: si trae "sueno" se usa como frase de portada)
+  "lugares": ["La Alhambra", "Albaicin", ...],(cada lugar = un plano con su foto)
+  "post_id": 89786,
+  "pasos": [{"titulo": [...], "texto": ["..."]}, ...],  (si una frase menciona un lugar, sale como dato bajo su foto)
   "cta": "viajarporviajar.com"
 }
 """
 import glob
+import html
+import io
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.parse
 import urllib.request
 import wave
 
+import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 W, H = 1080, 1920
+FPS = 30
+OV = 0.30            # fundido encadenado entre planos (s)
 HERE = os.path.dirname(os.path.abspath(__file__))
-FONT_TITLE = os.path.join(HERE, "fonts", "CormorantGaramond.ttf")  # titulos de la web
-FONT_BODY = os.path.join(HERE, "fonts", "Lora.ttf")                 # texto de la web
+FONT_TITLE = os.path.join(HERE, "fonts", "CormorantGaramond.ttf")
+FONT_BODY = os.path.join(HERE, "fonts", "Lora.ttf")
 
-# Paleta Viajar por Viajar: cobre del logo (brujula), marron cafe del texto y crema de la web
-ORANGE = (190, 112, 62, 255)   # acento: cobre/terracota del logo (kicker, pastillas, vinetas, marco)
-TEAL = (238, 172, 120, 255)    # cobre claro: kicker y texto destacado sobre fondo oscuro
-INK = (255, 250, 244, 255)     # texto sobre el acento (crema)
-CREAM = (255, 250, 244, 255)   # texto principal sobre el fondo oscuro
-LIGHT = (26, 18, 16)           # fondo oscuro (marron casi negro) que se mezcla con la foto desenfocada
-CORAL = (190, 112, 62, 255)
+ORANGE = (190, 112, 62, 255)
+TEAL = (238, 172, 120, 255)
+CREAM = (255, 250, 244, 255)
 BRAND = "VIAJAR POR VIAJAR"
+SAFE_BOTTOM = 1640   # la interfaz de Facebook tapa el borde inferior
+SS = 2
+UA = "ViajarReelsBot/1.0 (https://github.com/franmrr7-ctrl/reels-viajar; reel generator for viajarporviajar.com) python-urllib"
 
-CARD_W, CARD_X = 960, 60
-CARD_R, BORDER = 44, 6
-PANEL_Y, PANEL_H = 170, 700   # tarjeta de foto de las escenas de ingredientes / pasos
-HERO_MIN, HERO_MAX = 560, 820  # alto de la tarjeta de la portada segun la proporcion de la foto
-SAFE_BOTTOM = 1690            # deja libre el borde inferior de la interfaz de Facebook
+HOOK_LINES = [
+    "Un lugar para quedarte sin palabras",
+    "El viaje que vas a querer hacer",
+    "Prepárate para enamorarte",
+    "Así de espectacular es",
+    "Apunta este destino ya",
+    "Cierra los ojos y piensa: aquí",
+]
 
-SS = 2  # supersampling del texto: se dibuja al doble y se reduce con Lanczos
+STOP = {"de", "del", "la", "las", "el", "los", "y", "e", "en", "un", "una", "su", "sus", "al", "por", "para", "con",
+        "the", "of", "and", "a", "o", "ruta", "parque", "nacional"}
 
 
 def font(size, weight="Bold", kind="title"):
@@ -96,105 +107,12 @@ def _wrap(draw, text, fnt, maxw):
     return lines
 
 
-CHIP_RE = [
-    (re.compile(r"(\d+(?:[.,]\d+)?)\s*(?:€|euros?\b)", re.I), lambda m: f"{m.group(1)} €"),
-    (re.compile(r"(\d+(?:[.,]\d+)?)\s*(?:d[ií]as?\b)", re.I), lambda m: f"{m.group(1)} DÍAS" if m.group(1) != "1" else "1 DÍA"),
-    (re.compile(r"(\d+(?:[.,]\d+)?)\s*(?:horas?\b|h\b)", re.I), lambda m: f"{m.group(1)} H"),
-    (re.compile(r"(\d+(?:[.,]\d+)?)\s*(?:min(?:utos?)?\b)", re.I), lambda m: f"{m.group(1)} MIN"),
-    (re.compile(r"(\d+(?:[.,]\d+)?)\s*km\b", re.I), lambda m: f"{m.group(1)} KM"),
-]
+
+import unicodedata
 
 
-def chips_from(lines, limit=4):
-    """Extrae precio / duracion / distancia de las lineas del apartado."""
-    found, seen = [], set()
-    for ln in lines:
-        for rx, fmt in CHIP_RE:
-            for m in rx.finditer(ln):
-                c = fmt(m)
-                if c not in seen:
-                    seen.add(c)
-                    found.append(c)
-    return found[:limit]
-
-
-class _SD:
-    """Dibujante que escala coordenadas y tamanos por SS."""
-    def __init__(self, d):
-        self.d = d
-
-    def text(self, xy, t, font=None, fill=None, anchor=None):
-        try:  # cifras de caja alta (lnum): en Cormorant las cifras por defecto son "elzevirianas" y bajan de la linea
-            self.d.text((xy[0] * SS, xy[1] * SS), t, font=font, fill=fill, anchor=anchor, features=["lnum"])
-        except Exception:
-            self.d.text((xy[0] * SS, xy[1] * SS), t, font=font, fill=fill, anchor=anchor)
-
-    def rectangle(self, xy, fill=None):
-        self.d.rectangle(tuple(v * SS for v in xy), fill=fill)
-
-    def ellipse(self, xy, fill=None):
-        self.d.ellipse(tuple(v * SS for v in xy), fill=fill)
-
-    def rounded_rectangle(self, xy, radius=0, fill=None):
-        self.d.rounded_rectangle(tuple(v * SS for v in xy), radius=radius * SS, fill=fill)
-
-    def textlength(self, t, font=None):
-        return self.d.textlength(t, font=font) / SS
-
-
-def fit_title(d, lines, size, maxw=960):
-    while size > 60 and any(d.textlength(l, font=font(size)) > maxw for l in lines):
-        size -= 4
-    return size
-
-
-def text_layer(path, kicker, title_lines, body, body_size=46, title_size=120, bullets=True,
-               y0=720, chips=None, body_fill=CREAM, draw=True, only=None, skip_head=False):
-    """Dibuja la capa de texto. Con draw=False solo mide y devuelve la y final (sin escribir nada)."""
-    big = Image.new("RGBA", (W * SS, H * SS) if draw else (8, 8), (0, 0, 0, 0))
-    d = _SD(ImageDraw.Draw(big))
-    # rotulo de marca: banda naranja como la del logo
-    bf = font(54)
-    tw = d.textlength(BRAND, font=bf)
-    if not skip_head:
-        d.rounded_rectangle((60, 62, 60 + tw + 56, 62 + 84), radius=16, fill=ORANGE)
-        d.text((88, 62 + 42), BRAND, font=bf, fill=INK, anchor="lm")
-    y = y0
-    if kicker:
-        if not skip_head:
-            d.text((60, y), kicker, font=font(66), fill=TEAL)
-        y += 96
-    if title_lines:
-        ts = fit_title(d, title_lines, title_size)
-        for ln in title_lines:
-            if not skip_head:
-                d.text((60, y), ln, font=font(ts), fill=CREAM)
-            y += int(ts * 1.2)
-        y += 40
-    if chips:
-        cf = font(60)
-        x = 60
-        for c in chips:
-            cw = d.textlength(c, font=cf)
-            if not skip_head:
-                d.rounded_rectangle((x, y, x + cw + 52, y + 84), radius=42, fill=ORANGE)
-                d.text((x + 26, y + 42), c, font=cf, fill=INK, anchor="lm")
-            x += cw + 52 + 16
-        y += 84 + 28
-    bfont = font(body_size, kind="body")
-    for bi, item in enumerate(body):
-        lines = wrap(d, item, bfont, 860 if bullets else 960)
-        show = only is None or only == bi
-        if bullets and show:
-            d.ellipse((60, y + body_size * 0.38, 60 + 20, y + body_size * 0.38 + 20), fill=ORANGE)
-        for ln in lines:
-            if show:
-                d.text((105 if bullets else 60, y), ln, font=bfont, fill=body_fill)
-            y += int(body_size * 1.32)
-        y += 20 if bullets else 8
-    if draw:
-        big.resize((W, H), Image.LANCZOS).save(path)
-    return y
+def norm(s):
+    return "".join(c for c in unicodedata.normalize("NFD", str(s).lower()) if unicodedata.category(c) != "Mn")
 
 
 def as_lines(v):
@@ -203,250 +121,475 @@ def as_lines(v):
     return list(v)
 
 
-def cover(img, w, h):
-    """Escala la foto para cubrir w x h y recorta al centro. Las fotos de la web son pequenas:
-    se amplian con Lanczos y se afinan un poco para que no se vean blandas."""
-    s = max(w / img.width, h / img.height)
-    nw, nh = max(w, int(round(img.width * s))), max(h, int(round(img.height * s)))
-    out = img.resize((nw, nh), Image.LANCZOS)
-    if s > 1.05:
-        out = out.filter(ImageFilter.UnsharpMask(radius=1.4, percent=55 if s > 1.35 else 35, threshold=2))
-    l, t = (nw - w) // 2, (nh - h) // 2
-    return out.crop((l, t, l + w, t + h))
+def tokens_of(text):
+    return [t for t in re.findall(r"[a-z0-9]{4,}", norm(text)) if t not in STOP]
 
 
-def make_bg(base, card_y, card_h):
-    """Fondo: foto desenfocada y oscurecida, con sombra y marco naranja alrededor de la tarjeta de foto."""
-    bg = base.copy().convert("RGBA")
-    sh = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    ImageDraw.Draw(sh).rounded_rectangle((CARD_X, card_y + 18, CARD_X + CARD_W, card_y + card_h + 18),
-                                         radius=CARD_R, fill=(0, 0, 0, 120))
-    bg = Image.alpha_composite(bg, sh.filter(ImageFilter.GaussianBlur(30)))
-    ImageDraw.Draw(bg).rounded_rectangle((CARD_X - BORDER, card_y - BORDER, CARD_X + CARD_W + BORDER,
-                                          card_y + card_h + BORDER), radius=CARD_R + BORDER, fill=ORANGE)
-    return bg.convert("RGB")
-
-
-def make_mask(card_h):
-    m = Image.new("L", (CARD_W * 2, card_h * 2), 0)
-    ImageDraw.Draw(m).rounded_rectangle((0, 0, CARD_W * 2 - 1, card_h * 2 - 1), radius=CARD_R * 2, fill=255)
-    return m.resize((CARD_W, card_h), Image.LANCZOS)
-
-
-def fetch_photo(url0, path):
-    # WordPress guarda miniaturas "nombre-300x200.jpg": probamos primero el original a maxima resolucion
-    cands = [re.sub(r"-\d{2,4}x\d{2,4}(\.[A-Za-z]+)$", r"\1", url0), url0]
-    blob = None
-    for u in dict.fromkeys(cands):
-        try:
-            req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=60) as r:
-                blob = r.read()
+def clean_destino(lines):
+    t = " ".join(lines).strip()
+    for _ in range(3):
+        t2 = re.sub(r"(?i)^(ruta|gu[ií]a|viaje|escapada|itinerario|qu[eé] ver|descubre|visitar|visita|los mejores lugares)"
+                    r"(\s+(por|en|a|de|el|la|los|las))*\s+", "", t).strip()
+        if t2 == t:
             break
+        t = t2
+    t = re.sub(r"(?i)\s+(en|durante)\s+(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|"
+               r"diciembre|invierno|verano|oto[ñn]o|primavera|semana santa|navidad)\b.*", "", t).strip()
+    return t or " ".join(lines).strip()
+
+
+def clean_place(p):
+    p = re.sub(r"\(.*?\)", "", p)
+    p = re.sub(r"(?i)^(el|la|los|las|un|una)\s+", "", p.strip())
+    p = re.sub(r"(?i)\s+(y|e)\s+(su|sus|el|la|los|las)\b.*", "", p)
+    p = re.sub(r"(?i)\s+en\s+(canoa|barco|bici|bicicleta|coche|tren|globo|kayak)\b.*", "", p)
+    p = re.sub(r"(?i)^(la\s+)?(aguja|ruta|visita|paseo)\s+(de|por)\s+", "", p.strip())
+    return p.strip()
+
+
+# ---------------------------------------------------------------- fotos: Wikimedia Commons y articulo
+def http_get(url, tries=3, timeout=60):
+    cdir = os.environ.get("REEL_CACHE")  # solo para pruebas locales: evita repetir descargas
+    cf = os.path.join(cdir, re.sub(r"\W", "_", url)[-180:]) if cdir else None
+    if cf and os.path.exists(cf):
+        return open(cf, "rb").read()
+    blob = _http_get(url, tries, timeout)
+    if cf:
+        os.makedirs(cdir, exist_ok=True)
+        open(cf, "wb").write(blob)
+    return blob
+
+
+def _http_get(url, tries, timeout):
+    for i in range(tries):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
         except Exception as ex:
-            print("foto no disponible:", u, ex)
-    if blob is None:
-        raise RuntimeError("sin foto: " + url0)
-    open(path, "wb").write(blob)
-    return Image.open(path).convert("RGB")
+            if i == tries - 1:
+                raise
+            time.sleep(5 * (i + 1) if "429" in str(ex) else 1.5 * (i + 1))
 
 
-def article_photos(post_id, exclude, n=5):
-    """Fotos del propio articulo (API de WordPress): grandes, sin duplicados y repartidas a lo largo del texto."""
-    import html
+BAD_TITLE = re.compile(r"\b(map|mapa|flag|bandera|logo|coat of arms|escudo|locator|diagram|chart|poster|stamp|graph|"
+                       r"banknote|painting|print|engraving|postcard|illustration|drawing|satellite|landsat|"
+                       r"portrait|interior|statue|plaque|sign|signs|menu|ticket|screenshot|rendering)\b", re.I)
+SCENIC = re.compile(r"\b(landscape|sunset|sunrise|view|views|panorama|panoramic|mountain|mountains|lake|beach|coast|"
+                    r"skyline|valley|canyon|rock|falls|waterfall|aerial|bay|river|cliff|island|temple|castle|bridge|"
+                    r"old town|square|plaza|harbor|harbour|hills|sea|ocean|desert|glacier|forest)\b", re.I)
+
+
+def strip_html(s):
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", s or ""))).strip()
+
+
+def commons_search(query, limit=14):
+    params = {"action": "query", "generator": "search", "gsrsearch": query + " filetype:bitmap", "gsrnamespace": 6,
+              "gsrlimit": limit, "prop": "imageinfo", "iiprop": "url|size|mime|extmetadata", "iiurlwidth": 1920,
+              "format": "json"}
+    url = "https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(params)
     try:
-        req = urllib.request.Request(
-            f"https://viajarporviajar.com/wp-json/wp/v2/posts/{post_id}?_fields=content",
-            headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=60) as r:
-            content = json.load(r)["content"]["rendered"]
+        d = json.loads(http_get(url, timeout=40).decode("utf-8", "ignore"))
+    except Exception as ex:
+        print("commons no disponible:", ex)
+        return []
+    pages = list((d.get("query") or {}).get("pages", {}).values())
+    pages.sort(key=lambda p: p.get("index", 99))
+    return pages
+
+
+def aesthetics(im):
+    """Puntuacion barata de 'foto bonita': contraste y color (las fotos veladas o grises puntuan poco)."""
+    sm = im.copy()
+    sm.thumbnail((240, 240))
+    g = np.asarray(sm.convert("L"), dtype=np.float32)
+    hsv = np.asarray(sm.convert("HSV"), dtype=np.float32)
+    return float(g.std()) / 50.0 + 2.0 * float(hsv[..., 1].mean()) / 255.0, float(g.std())
+
+
+def commons_pick(queries, toks, used, want_scenic=False, must=None, top_k=4):
+    """Mejor foto grande y bonita, sin duplicar y que de verdad mencione el lugar.
+    Devuelve (PIL.Image, credito, titulo, puntos) o None."""
+    cands = []
+    for q in queries:
+        for p in commons_search(q):
+            ii = (p.get("imageinfo") or [{}])[0]
+            w, h = ii.get("width", 0), ii.get("height", 0)
+            title = p.get("title", "")
+            if ii.get("mime") not in ("image/jpeg", "image/webp") or w < 1600 or h < 1000:
+                continue
+            if not (0.45 <= w / h <= 3.0) or BAD_TITLE.search(title) or title in used:
+                continue
+            if re.search(r"\b1\d{3}\b", title):  # escaneos antiguos
+                continue
+            meta = ii.get("extmetadata") or {}
+            lic = (meta.get("LicenseShortName") or {}).get("value", "")
+            if not re.search(r"cc|public domain|pd", lic, re.I) or re.search(r"\b(nc|nd)\b|-n[cd]|fair|gfdl$", lic, re.I):
+                continue
+            text = norm(title + " " + strip_html((meta.get("ImageDescription") or {}).get("value", "")) + " " +
+                        (meta.get("Categories") or {}).get("value", ""))
+            if re.search(r"satellite|landsat|remote sensing|\bnasa\b|orthophoto|\bmap\b|diagram|infographic|collage", text):
+                continue
+            if toks and not any(t in text for t in toks):
+                continue
+            if must and not any(t in text for t in must):
+                continue
+            rel = (-0.4 * p.get("index", 99) + (3 if (want_scenic and SCENIC.search(title)) else 0) +
+                   (1 if w >= 2400 else 0) + (2 if h >= 1900 or w >= 2800 else 0) -
+                   (4 if re.search(r"aerial|airplane|window|from the air", text) else 0))
+            artist = strip_html((meta.get("Artist") or {}).get("value", "")) or "Wikimedia Commons"
+            cands.append((rel, title, ii.get("thumburl") or ii.get("url"), artist[:40], lic))
+        if cands:
+            break
+        time.sleep(0.4)
+    cands.sort(key=lambda c: -c[0])
+    best = None
+    for rel, title, url, artist, lic in cands[:top_k]:
+        try:
+            im = Image.open(io.BytesIO(http_get(url))).convert("RGB")
+        except Exception as ex:
+            print("no se pudo bajar", title, ex)
+            continue
+        aes, sd = aesthetics(im)
+        print(f"   candidata {title[:48]!r} rel={rel:.1f} aes={aes:.2f} contraste={sd:.0f}")
+        if sd < 30:  # velada / gris
+            continue
+        total = rel + 4 * aes
+        if best is None or total > best[0]:
+            best = (total, im, f"Foto: {artist} · {lic}", title)
+        time.sleep(0.8)
+    if not best:
+        return None
+    used.add(best[3])
+    return best[1], best[2], best[3], best[0]
+
+
+def article_images(post_id):
+    """Fotos del propio articulo (reserva): lista de (url, texto alternativo)."""
+    if not post_id:
+        return []
+    try:
+        d = json.loads(http_get(f"https://viajarporviajar.com/wp-json/wp/v2/posts/{post_id}?_fields=content").decode())
     except Exception as ex:
         print("no se pudo leer el articulo:", ex)
         return []
-    key = lambda u: re.sub(r"-\d{2,4}x\d{2,4}(?=\.)", "", u).rsplit("/", 1)[-1].lower()
-    seen, out = {key(exclude)}, []
-    for m in re.finditer(r"<img[^>]*>", content):
+    out, seen = [], set()
+    for m in re.finditer(r"<img[^>]*>", d["content"]["rendered"]):
         tag = m.group(0)
         src = re.search(r'\ssrc="([^"]+)"', tag)
-        wd = re.search(r'\swidth="(\d+)"', tag)
-        if not src or (wd and int(wd.group(1)) < 600):
+        if not src:
             continue
         u = html.unescape(src.group(1))
-        if key(u) in seen or "logo" in u.lower() or "avatar" in u.lower():
+        k = re.sub(r"-\d{2,4}x\d{2,4}(?=\.)", "", u).rsplit("/", 1)[-1].lower()
+        if k in seen or "logo" in u.lower() or "avatar" in u.lower():
             continue
-        seen.add(key(u))
-        out.append(u)
-    if len(out) > n:
-        out = [out[round(i * (len(out) - 1) / (n - 1))] for i in range(n)]
+        seen.add(k)
+        alt = re.search(r'\salt="([^"]*)"', tag)
+        out.append((u, html.unescape(alt.group(1)) if alt else ""))
     return out
+
+
+def load_url(url):
+    cands = [re.sub(r"-\d{2,4}x\d{2,4}(\.[A-Za-z]+)$", r"\1", url), url]
+    for u in dict.fromkeys(cands):
+        try:
+            return Image.open(io.BytesIO(http_get(u))).convert("RGB")
+        except Exception as ex:
+            print("foto no disponible:", u, ex)
+    return None
+
+
+# ---------------------------------------------------------------- texto
+class TL:
+    """Medidor que devuelve anchos en px del video aunque se dibuje al doble (SS)."""
+    def __init__(self, d):
+        self.d = d
+
+    def textlength(self, t, font=None):
+        return self.d.textlength(t, font=font) / SS
+
+
+def title_font(size):
+    f = ImageFont.truetype(FONT_TITLE, int(size * 1.2 * SS))
+    try:
+        f.set_variation_by_name("Bold")
+    except Exception:
+        pass
+    return f
+
+
+def body_font(size):
+    f = ImageFont.truetype(FONT_BODY, int(size * SS))
+    try:
+        f.set_variation_by_axes([560])
+    except Exception:
+        pass
+    return f
+
+
+def draw_txt(d, xy, t, fnt, fill, anchor=None):
+    try:
+        d.text((xy[0] * SS, xy[1] * SS), t, font=fnt, fill=fill, anchor=anchor, features=["lnum"])
+    except Exception:
+        d.text((xy[0] * SS, xy[1] * SS), t, font=fnt, fill=fill, anchor=anchor)
+
+
+def build_text(kicker, title, subs, credit, tsize, bottom, ssize=52, brand=True):
+    """Capa de texto (RGBA a tamano de video) anclada abajo: kicker cobre, titulo grande, frases cortas, credito."""
+    mk = lambda: Image.new("RGBA", (W * SS, H * SS), (0, 0, 0, 0))
+    layer, shadow = mk(), mk()
+    dl, ds = ImageDraw.Draw(layer), ImageDraw.Draw(shadow)
+    tl = TL(dl)
+    # el titulo se ajusta a 2 lineas como maximo y a 960 px de ancho
+    size = tsize
+    while True:
+        f = title_font(size)
+        lines = []
+        for part in title:
+            lines += wrap(tl, part, f, 940)
+        if (len(lines) <= 2 and all(tl.textlength(l, font=f) <= 940 for l in lines)) or size <= 70:
+            break
+        size -= 6
+    bf = body_font(ssize)
+    sub_lines = []
+    for s in subs:
+        sub_lines += wrap(tl, s, bf, 900)[:2]
+    h_title = int(size * 1.15) * len(lines)
+    h_subs = int(ssize * 1.38) * len(sub_lines)
+    total_h = (84 if kicker else 0) + h_title + (28 + h_subs if sub_lines else 0)
+    y = bottom - total_h
+    if kicker:
+        for dd, col in ((ds, (0, 0, 0, 255)), (dl, TEAL)):
+            draw_txt(dd, (60, y), kicker, title_font(46), col)
+        y += 84
+    for ln in lines:
+        for dd, col in ((ds, (0, 0, 0, 255)), (dl, CREAM)):
+            draw_txt(dd, (60, y), ln, title_font(size), col)
+        y += int(size * 1.15)
+    if sub_lines:
+        y += 28
+        for ln in sub_lines:
+            for dd, col in ((ds, (0, 0, 0, 255)), (dl, CREAM)):
+                draw_txt(dd, (60, y), ln, bf, col)
+            y += int(ssize * 1.38)
+    if credit:
+        cf = body_font(27)
+        for dd, col in ((ds, (0, 0, 0, 255)), (dl, (255, 250, 244, 200))):
+            draw_txt(dd, (60, SAFE_BOTTOM - 14), credit, cf, col)
+    if brand:
+        bff = title_font(40)
+        tw = tl.textlength(BRAND, font=bff)
+        dl.rounded_rectangle((60 * SS, 56 * SS, (60 + tw + 44) * SS, 124 * SS), radius=14 * SS, fill=ORANGE)
+        draw_txt(dl, (82, 90), BRAND, bff, CREAM, anchor="lm")
+    shadow = shadow.filter(ImageFilter.GaussianBlur(7 * SS))
+    sh_a = shadow.getchannel("A").point(lambda v: int(v * 0.75))
+    shadow = Image.merge("RGBA", (*shadow.split()[:3], sh_a))
+    out = Image.alpha_composite(shadow, layer).resize((W, H), Image.LANCZOS)
+    return out
+
+
+def gradient_masks():
+    """Mascaras L (H,W): oscurecen abajo (texto legible) y un poco arriba (marca), sin tocar el centro."""
+    ys = np.arange(H, dtype=np.float32)
+    a = np.zeros(H, dtype=np.float32)
+    b0 = 660.0
+    m = ys > b0
+    a[m] = 0.86 * (((ys[m] - b0) / (H - b0)) ** 1.2)
+    m2 = ys < 330
+    a[m2] = np.maximum(a[m2], 0.38 * (1 - ys[m2] / 330.0) ** 1.5)
+    col = Image.fromarray((a * 255).astype(np.uint8)[:, None].repeat(W, axis=1), "L")
+    return col, col.point(lambda v: int(v * 0.6))
+
+
+GRAD_FULL = GRAD_SQ = None
+
+
+# ---------------------------------------------------------------- planos
+def ease(u):
+    u = min(max(u, 0.0), 1.0)
+    return u * u * (3 - 2 * u)
+
+
+class Scene:
+    def __init__(self, img, dur, idx, text_img, first=False):
+        self.dur, self.first = dur, first
+        w, h = img.size
+        s0 = max(W / w, H / h)
+        self.full = s0 <= 1.85         # foto suficientemente grande para ir a pantalla completa
+        if self.full and s0 < 0.9:     # fotos enormes: se reducen una vez para que cada fotograma sea barato
+            k = 0.9 / s0
+            img = img.resize((int(w * k), int(h * k)), Image.LANCZOS)
+            w, h = img.size
+            s0 = max(W / w, H / h)
+        self.img, self.w, self.h, self.s0 = img, w, h, s0
+        z0, z1 = (1.0, 1.12) if idx % 3 == 0 else (1.04, 1.13) if idx % 3 == 1 else (1.12, 1.02)
+        a, b = (0.2, 0.8) if idx % 2 else (0.8, 0.2)
+        self.z0, self.z1, self.p0, self.p1 = z0, z1, a, b
+        if not self.full:
+            # foto pequena: cuadrado de 1080 x 1080 (recorte con paneo) sobre un fondo desenfocado de la propia foto
+            sc = max(W / w, H / h)
+            bg = img.resize((int(w * sc) + 2, int(h * sc) + 2), Image.BILINEAR)
+            bg = bg.crop(((bg.width - W) // 2, (bg.height - H) // 2, (bg.width - W) // 2 + W, (bg.height - H) // 2 + H))
+            bg = bg.filter(ImageFilter.GaussianBlur(38))
+            self.bg = Image.blend(bg, Image.new("RGB", (W, H), (20, 14, 12)), 0.55)
+            self.sq, self.top = 1080, 300
+        bb = text_img.getchannel("A").getbbox() or (0, 0, 8, 8)
+        self.tb = bb
+        crop = text_img.crop(bb)
+        self.t_rgb, self.t_a = crop.convert("RGB"), crop.getchannel("A")
+
+    def photo(self, u):
+        e = ease(u)
+        z = self.z0 + (self.z1 - self.z0) * e
+        p = self.p0 + (self.p1 - self.p0) * e
+        if self.full:
+            cw, ch = W / (self.s0 * z), H / (self.s0 * z)
+            wide = self.w * H > self.h * W
+            x0 = (self.w - cw) * (p if wide else 0.5)
+            y0 = (self.h - ch) * (0.5 if wide else p)
+            return self.img.resize((W, H), Image.BICUBIC, box=(x0, y0, x0 + cw, y0 + ch))
+        side = min(self.w, self.h) / z
+        x0 = (self.w - side) * (p if self.w > self.h else 0.5)
+        y0 = (self.h - side) * (0.5 if self.w >= self.h else p)
+        out = self.bg.copy()
+        out.paste(self.img.resize((self.sq, self.sq), Image.BICUBIC, box=(x0, y0, x0 + side, y0 + side)), (0, self.top))
+        return out
+
+    def frame(self, t):
+        im = self.photo(t / self.dur)
+        im.paste((0, 0, 0), (0, 0), GRAD_FULL if self.full else GRAD_SQ)
+        fa = 1.0 if self.first else ease((t - 0.25) / 0.35)
+        if fa > 0:
+            mask = self.t_a if fa >= 1 else self.t_a.point(lambda v: int(v * fa))
+            im.paste(self.t_rgb, (self.tb[0], self.tb[1]), mask)
+        return im
 
 
 def main(src, dst):
     data = json.load(open(src, encoding="utf-8"))
     tmp = tempfile.mkdtemp(prefix="reel_")
-
-    photo = fetch_photo(data["photo_url"], os.path.join(tmp, "foto"))
-    # una foto distinta del propio articulo para cada escena (si faltan, se repite la portada)
-    extra = []
-    fotos = data.get("fotos") or (article_photos(data["post_id"], data["photo_url"]) if data.get("post_id") else [])
-    for i, u in enumerate(fotos[:6]):
-        try:
-            extra.append(fetch_photo(u, os.path.join(tmp, f"extra{i}")))
-        except Exception as ex:
-            print("foto extra no disponible:", u, ex)
-    # fotos unicas del articulo; si faltan (articulos antiguos sin fotos propias) se reutilizan con otro encuadre
-    uniq = [photo] + extra
-    focus = [(0.5, 0.5, 1.0), (0.12, 0.45, 1.35), (0.88, 0.55, 1.35), (0.5, 0.15, 1.35), (0.5, 0.9, 1.35), (0.25, 0.7, 1.5)]
-    scene_photos = []
-    for si_ in range(5):
-        k = si_ // len(uniq)
-        img = uniq[si_ % len(uniq)]
-        if k == 0:
-            scene_photos.append(img)
-        else:
-            fx, fy, z = focus[(si_ + k) % len(focus)]
-            if z == 1.0:
-                fx, fy, z = focus[1]
-            cw, chh = img.width / z, img.height / z
-            x0, y0 = (img.width - cw) * fx, (img.height - chh) * fy
-            scene_photos.append(img.crop((int(x0), int(y0), int(x0 + cw), int(y0 + chh))))
-
-    def make_base(img):
-        """Fondo de cada escena: su propia foto muy desenfocada y oscurecida."""
-        sc = max(W / img.width, H / img.height)
-        bb = img.resize((int(img.width * sc) + 1, int(img.height * sc) + 1), Image.LANCZOS)
-        bb = bb.crop(((bb.width - W) // 2, (bb.height - H) // 2, (bb.width - W) // 2 + W,
-                      (bb.height - H) // 2 + H)).filter(ImageFilter.GaussianBlur(40))
-        return Image.blend(bb, Image.new("RGB", (W, H), LIGHT), 0.74)
-
-    pasos = data["pasos"][:3]
-    ing = as_lines(data["lugares"])[:5]
-    cta = data.get("cta", "viajarporviajar.com")
-    titulo, gancho = as_lines(data["titulo"]), as_lines(data["gancho"])
-    destino = " ".join(titulo).upper()
-
-    def words(lines):
-        return sum(len(l.split()) for l in lines)
-
-    # Estructura (≈20 s): GANCHO grande -> lista que se revela linea a linea -> 3 datos (uno por escena) -> cierre
-    # que repite la foto y el encuadre de la portada (el bucle invita a volver a verlo).
-    scenes = [
-        dict(name="s1", kind="hook", dur=3.0, kicker=destino, title=gancho, body=[], tsz=150, bsz=60,
-             bul=False, photo=scene_photos[0], zoom=0.07),
-        dict(name="s2", kind="list", dur=round(0.6 + 0.55 * (len(ing) - 1) + 1.5, 2), kicker="NO TE PUEDES PERDER",
-             title=[], body=ing, tsz=110, bsz=74, bul=True, photo=scene_photos[1], pan=(0.9, 0.3)),
-    ]
-    for i, p in enumerate(pasos, 1):
-        body = as_lines(p["texto"])[:2]
-        dur = max(2.8, min(4.2, 1.5 + 0.24 * words(body)))
-        scenes.append(dict(name=f"s{i+2}", kind="panel", dur=dur, kicker=f"{i} DE {len(pasos)}",
-                           title=as_lines(p["titulo"]), body=body, tsz=150, bsz=84, bul=False,
-                           photo=scene_photos[i + 1] if i + 1 < len(scene_photos) else photo,
-                           pan=((0.4, 0.8) if i % 2 else (0.8, 0.3)), chips=chips_from(as_lines(p["texto"]))))
-    scenes.append(dict(name="s6", kind="hook", dur=3.0, kicker=cta.upper(), title=["Guía", "completa"],
-                       body=["Todos los datos, precios y mapa", "Enlace en el primer comentario"], tsz=150, bsz=58,
-                       bul=False, photo=photo, zoom=0.07))
-    total = sum(sc["dur"] for sc in scenes)
-
-    bar_path = os.path.join(tmp, "bar.png")
-    Image.new("RGB", (W, 12), ORANGE[:3]).save(bar_path)
-
-    files, offset = [], 0.0
-    for si, sc in enumerate(scenes):
-        name, dur, kind = sc["name"], sc["dur"], sc["kind"]
-        kicker, title, body, tsz, bsz, bul = sc["kicker"], sc["title"], sc["body"], sc["tsz"], sc["bsz"], sc["bul"]
-        chips = sc.get("chips")
-        sphoto = sc["photo"]
-        bodyfill = TEAL if kind == "hook" else CREAM
-        if kind == "hook":
-            # texto arriba (el gancho es lo primero que se lee) y la foto debajo, ocupando el resto
-            while True:
-                end = text_layer(None, kicker, title, body, body_size=bsz, title_size=tsz, bullets=bul, y0=190,
-                                 draw=False, body_fill=bodyfill)
-                cy = end + 24
-                ch = int(min(900, SAFE_BOTTOM - cy)) // 2 * 2
-                if ch >= 560 or tsz <= 90:
-                    break
-                tsz -= 10
-            y0 = 190
-        else:
-            cy, ch = PANEL_Y, PANEL_H
-            y0 = PANEL_Y + PANEL_H + 56
-            while bsz > 34 and text_layer(None, kicker, title, body, body_size=bsz, title_size=tsz, bullets=bul,
-                                          y0=y0, chips=chips, draw=False, body_fill=bodyfill) > SAFE_BOTTOM:
-                bsz -= 2
-        bg = os.path.join(tmp, f"bg_{name}.png")
-        make_bg(make_base(sphoto), cy, ch).save(bg)
-        mask = os.path.join(tmp, f"mask_{name}.png")
-        make_mask(ch).save(mask)
-        reveal = kind == "list"
-        layer = os.path.join(tmp, f"{name}.png")
-        text_layer(layer, kicker, title, body, body_size=bsz, title_size=tsz, bullets=bul, y0=y0, chips=chips,
-                   body_fill=bodyfill, only=-1 if reveal else None)
-        rlayers = []
-        if reveal:
-            for k in range(len(body)):
-                rp = os.path.join(tmp, f"{name}_r{k}.png")
-                text_layer(rp, kicker, title, body, body_size=bsz, title_size=tsz, bullets=bul, y0=y0, body_fill=bodyfill,
-                           only=k, skip_head=True)
-                rlayers.append((rp, 0.6 + 0.55 * k))
-        src_img = cover(sphoto, int(CARD_W * 1.12 * 2), int(ch * 1.12 * 2))  # al doble: el zoom/paneo se reduce despues, sin temblor
-        src_path = os.path.join(tmp, f"{name}_foto.jpg")
-        src_img.save(src_path, quality=95)
-        out = os.path.join(tmp, f"{name}.mp4")
-        first = si == 0
-        # la portada (escena 1) lleva el texto desde el primer fotograma: Facebook lo usa como miniatura
-        text_fx = "format=rgba" if first else "format=rgba,fade=t=in:st=0.1:d=0.35:alpha=1"
-        slide = "0" if first else "if(lt(t,0.45),36*(1-t/0.45),0)"
-        fin = "" if first else "fade=t=in:st=0:d=0.2,"
-        if kind == "hook":
-            z = sc["zoom"]
-            motion = (f"scale=w='iw*(1+{z}*t/{dur})':h=-1:eval=frame:flags=lanczos,crop={CARD_W*2}:{ch*2},"
-                      f"scale={CARD_W}:{ch}:flags=lanczos+accurate_rnd")
-        else:
-            mx = src_img.width - CARD_W * 2
-            x0, x1 = int(mx * sc["pan"][0]), int(mx * sc["pan"][1])
-            motion = (f"crop={CARD_W*2}:{ch*2}:x='{x0}+({x1}-{x0})*t/{dur}':y='(ih-oh)/2',"
-                      f"scale={CARD_W}:{ch}:flags=lanczos+accurate_rnd")
-        n_in = 5
-        fc = (f"[2:v]{text_fx}[t];[3:v]format=rgba[b];[4:v]format=gray[m];"
-              f"[1:v]{motion},eq=saturation=1.12:contrast=1.05,unsharp=5:5:0.4[c0];[c0][m]alphamerge[c];"
-              f"[0:v][c]overlay={CARD_X}:{cy}:format=gbrp[a];"
-              f"[a][t]overlay=0:'{slide}':format=gbrp[x0];")
-        prev = "x0"
-        for k, (rp, st) in enumerate(rlayers):
-            fc += (f"[{n_in+k}:v]format=rgba,fade=t=in:st={st}:d=0.3:alpha=1[r{k}];"
-                   f"[{prev}][r{k}]overlay=0:0:format=gbrp[x{k+1}];")
-            prev = f"x{k+1}"
-        fc += (f"[{prev}][b]overlay=x='-{W}+{W}*({offset}+t)/{total}':y=0:format=gbrp,"
-               f"scale=1440:2560:flags=lanczos+accurate_rnd+full_chroma_int:out_color_matrix=bt709,format=yuv420p,"
-               f"{fin}fade=t=out:st={dur-0.2}:d=0.2[v]")
-        cmd = ["ffmpeg", "-y", "-loglevel", "error"]
-        for p in [bg, src_path, layer, bar_path, mask] + [r[0] for r in rlayers]:
-            cmd += ["-framerate", "30", "-loop", "1", "-t", str(dur), "-i", p]
-        cmd += ["-filter_complex", fc, "-map", "[v]", "-r", "30",
-                "-c:v", "libx264", "-crf", "12", "-preset", "medium", "-tune", "film", "-g", "60", "-pix_fmt", "yuv420p",
-                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", out]
-        subprocess.run(cmd, check=True)
-        files.append(out)
-        offset += dur
-
-    lst = os.path.join(tmp, "list.txt")
-    with open(lst, "w") as f:
-        for p in files:
-            f.write(f"file '{p}'\n")
-    silent = os.path.join(tmp, "silent.mp4")
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", lst,
-                    "-c", "copy", silent], check=True)
-
-    # musica: pista CC0 real (carpeta music/) rotando por receta; si falla, musica sintetica
+    titulo = as_lines(data["titulo"])
+    destino = clean_destino(titulo)
+    d_up = destino.upper()
+    places = [p for p in as_lines(data["lugares"]) if p.strip()][:5]
     key = sum(ord(c) for c in str(data.get("name", data["titulo"])))
+    print("destino:", destino, "| lugares:", places)
+
+    # datos: frase de los apartados que menciona el lugar
+    sents = []
+    for p in data.get("pasos", []):
+        for ln in as_lines(p.get("texto", [])):
+            sents += [s.strip() for s in re.split(r"(?<=[.!?])\s+", ln) if 14 <= len(s.strip()) <= 78]
+
+    def fact_for(place):
+        toks = tokens_of(clean_place(place))
+        for s in sents:
+            if toks and any(t in norm(s) for t in toks):
+                return s
+        return None
+
+    used = set()
+    dest_toks = tokens_of(destino)
+    arts = article_images(data.get("post_id"))
+    art_used = set()
+
+    def article_for(place):
+        toks = tokens_of(place)
+        best = None
+        for i, (u, alt) in enumerate(arts):
+            if i in art_used:
+                continue
+            sc = sum(t in norm(alt) for t in toks)
+            if best is None or sc > best[0]:
+                best = (sc, i, u)
+        if best:
+            art_used.add(best[1])
+            return load_url(best[2])
+        return None
+
+    # --- 1) foto de cada lugar (Commons, con el destino como contexto); 2) la mas espectacular abre el reel
+    found = []
+    for i, pl in enumerate(places, 1):
+        q = clean_place(pl)
+        toks = tokens_of(q) or dest_toks
+        got = commons_pick([f"{q} {destino}", q], toks, used, want_scenic=True, must=dest_toks)
+        if got:
+            found.append(dict(place=pl, img=got[0], cr=got[1], score=got[3], fact=fact_for(pl)))
+        else:
+            im = article_for(pl)
+            found.append(dict(place=pl, img=im, cr=None, score=-99, fact=fact_for(pl)))
+        time.sleep(1.0)
+    cands = [f for f in found if f["cr"]]
+    if cands:
+        top = max(cands, key=lambda f: f["score"])
+        found.remove(top)               # su plano es la portada: no se repite luego
+        hero_img, hero_credit, hero_kicker = top["img"], top["cr"], top["place"].upper()
+    else:
+        hero = commons_pick([f"{destino} landscape", destino], dest_toks, used, want_scenic=True)
+        hero_img = hero[0] if hero else (load_url(data["photo_url"]) or next((f["img"] for f in found if f["img"]), None))
+        if hero_img is None:
+            raise RuntimeError("sin foto de portada")
+        hero_credit, hero_kicker = (hero[1] if hero else None), "DESCUBRE"
+    plan = [dict(img=hero_img, kicker=hero_kicker, title=[d_up.title() if len(d_up) > 14 else d_up],
+                 subs=[data.get("sueno") or HOOK_LINES[key % len(HOOK_LINES)]], credit=hero_credit, dur=2.8, hook=True)]
+    credits = [hero_credit] if hero_credit else []
+    for i, f in enumerate(found, 1):
+        plan.append(dict(img=f["img"] or hero_img, kicker=f"{i:02d}  ·  {d_up}", title=[f["place"]],
+                         subs=[f["fact"]] if f["fact"] else [], credit=f["cr"], dur=2.4 + (0.8 if f["fact"] else 0.0)))
+        if f["cr"]:
+            credits.append(f["cr"])
+    cta = data.get("cta", "viajarporviajar.com")
+    plan.append(dict(img=hero_img, kicker=cta.upper(), title=["Guía completa"],
+                     subs=["Todos los datos, precios y mapa. Enlace en el primer comentario."], credit=hero_credit, dur=2.8,
+                     hook=True))
+
+    scenes = []
+    for i, pl in enumerate(plan):
+        hook = pl.get("hook")
+        txt = build_text(pl["kicker"], pl["title"], pl["subs"], pl["credit"], tsize=215 if (hook and i == 0) else 150 if hook else 128,
+                         bottom=1480 if hook else 1500, ssize=56 if hook else 50)
+        scenes.append(Scene(pl["img"], pl["dur"], i, txt, first=(i == 0)))
+    starts, t = [], 0.0
+    for sc in scenes:
+        starts.append(t)
+        t += sc.dur - OV
+    total = t + OV
+    n = int(round(total * FPS))
+    print(f"{len(scenes)} planos, {total:.1f} s, {n} fotogramas")
+
+    global GRAD_FULL, GRAD_SQ
+    GRAD_FULL, GRAD_SQ = gradient_masks()
+    silent = os.path.join(tmp, "silent.mp4")
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS),
+           "-i", "-", "-vf", "scale=1080:1920:flags=lanczos+accurate_rnd+full_chroma_int:out_color_matrix=bt709,format=yuv420p",
+           "-c:v", "libx264", "-crf", "17", "-preset", "medium", "-tune", "film", "-g", "60", "-pix_fmt", "yuv420p",
+           "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", silent]
+    pr = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    for f in range(n):
+        T = f / FPS
+        act = [i for i, sc in enumerate(scenes) if starts[i] <= T < starts[i] + sc.dur] or [len(scenes) - 1]
+        cur = act[-1]
+        img = scenes[cur].frame(min(T - starts[cur], scenes[cur].dur - 1e-3))
+        if len(act) > 1:
+            prev = act[0]
+            img = Image.blend(scenes[prev].frame(min(T - starts[prev], scenes[prev].dur - 1e-3)), img,
+                              ease((T - starts[cur]) / OV))
+        bw = int(W * (T / total))
+        if bw > 0:
+            ImageDraw.Draw(img).rectangle((0, 0, bw, 9), fill=ORANGE[:3])
+        pr.stdin.write(img.tobytes())
+    pr.stdin.close()
+    if pr.wait() != 0:
+        raise RuntimeError("ffmpeg fallo")
+
+    # musica: pista CC0 real (carpeta music/) rotando por guia; si falla, musica sintetica
     tracks = sorted(glob.glob(os.path.join(HERE, "music", "*.m4a")))
     wav = os.path.join(tmp, "musica.wav")
     done = False
     if tracks:
         tr = tracks[key % len(tracks)]
-        off = 4 + (key * 7) % 50  # segundo de inicio distinto en cada receta
+        off = 4 + (key * 7) % 50
         r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", str(off), "-i", tr,
                             "-t", str(total + 0.5), "-ac", "2", "-ar", "44100", wav])
         done = r.returncode == 0 and os.path.exists(wav)
@@ -458,6 +601,8 @@ def main(src, dst):
                     "-af", f"loudnorm=I=-18:TP=-2:LRA=7,afade=t=in:st=0:d=0.8,afade=t=out:st={total-1.5}:d=1.5",
                     "-t", str(total), "-movflags", "+faststart", part], check=True)
     os.replace(part, dst)
+    with open(dst + ".credits.txt", "w", encoding="utf-8") as fh:
+        fh.write("\n".join(credits))
     print(f"ok: {dst} ({total:.1f} s)")
 
 
@@ -543,6 +688,7 @@ def make_music(path, seconds, sr=32000, variant=0):
         w.setsampwidth(2)
         w.setframerate(sr)
         w.writeframes(pcm.tobytes())
+
 
 
 if __name__ == "__main__":
